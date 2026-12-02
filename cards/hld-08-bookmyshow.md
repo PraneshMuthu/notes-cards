@@ -48,6 +48,12 @@ Single UPDATE by default: one seat, or seats that lock in a consistent order. Lo
 **Example:** two diners each grab one chopstick and wait forever; if everyone picks up the left one first, one just waits.
 **Trap:** Postgres's deadlock detector (after 1 s) aborts one as a backstop; that loser gets a 409 and retries.
 
+## BookMyShow: one `UPDATE … WHERE seat_id IN ('A1','A2')` per hold. Can two holds deadlock, and where does a deadlock really come from? {#hld08-deadlock-source}
+Rarely: both scan the index in the same order (A1 then A2), so the loser waits holding nothing. Deadlocks come from one UPDATE per seat in tap order, or from different statements (confirm by `hold_id`, the sweeper) locking the same rows in another order.
+**Why:** row locks (a per-row "in use" mark held until COMMIT) are taken one row at a time as the scan reaches them, not all at once. A circle needs two transactions each holding a row the other wants.
+**Example:** Asha taps A1 then A2, Ravi taps A2 then A1, and each seat is its own UPDATE: Asha holds A1 and waits for A2, Ravi holds A2 and waits for A1.
+**Trap:** sorting the `IN (…)` list changes nothing; it's a set.
+
 ## BookMyShow: hold seats with a Postgres conditional UPDATE or Redis `SET NX EX 600`? Pick one and name the risk of the other. {#hld08-db-vs-redis-hold}
 Postgres. With Redis holds, a key lost in a Redis failover mid-payment lets someone else grab a seat we are about to confirm.
 **Why:** in Postgres the hold and the booking share one source of truth, so confirm (seats → BOOKED + booking → CONFIRMED) is one transaction. The load (~360 writes/s, ≤1,000 holds/s behind the waiting room) needs nothing faster.
@@ -125,6 +131,7 @@ Users join a Redis sorted set `queue:{showId}` scored by arrival time. An admitt
 1M ÷ 5 s = 200K Redis reads/s, so 2–4 Redis nodes at ~100K ops/s each, and zero load on Postgres.
 **Why:** a position check is a cheap rank lookup on an in-memory sorted set, which is exactly why the queue lives in Redis, not the booking DB.
 **Example:** checking a token display board costs you a glance, not a conversation with the clerk.
+**Trap:** a cached "now serving" counter cuts this to almost nothing (see the ticket-counter card); the sorted set is for when you must drop people who leave.
 
 ## BookMyShow: user 800,000 in the queue would wait 40 minutes for nothing. What do you show them? {#hld08-honest-queue}
 "Very likely sold out" as soon as the admitted count clearly exceeds what the remaining seats can serve, then "Sold out" the moment available seats hit 0.
@@ -160,3 +167,26 @@ Annoying but never unsafe: seat maps fall back to Postgres read replicas (slower
 Enforce a per-account cap (e.g. 4 seats per show) inside the hold transaction itself.
 **Why:** a cap checked where the seats are written can't be skipped by calling the API directly; gateway rate limits, CAPTCHA and one verified phone per account slow down bots opening many accounts.
 **Example:** a ration shop's "2 kg per card" limit, ticked in the same register as the sale.
+
+## BookMyShow waiting room: does the queue hold users' booking requests or the users themselves, and why? {#hld08-queue-people}
+The users. Admitted people then open the live seat map and pick seats through the normal hold; nobody's seat choice waits in the queue.
+**Why:** availability changes every second, so a pre-chosen request is stale by the time it's served. Queuing people decides who chooses next, against the current map.
+**Example:** a token at a sweet shop gets you to the counter; you pick from what's left in the case then, not from what you wanted an hour ago.
+**Trap:** the queue doesn't create seats. ~97.5% still lose; it makes losing a cheap Redis answer instead of a melted database.
+
+## BookMyShow: a Postgres primary benchmarks ~5–10K simple writes/s. Why budget only ~1,000 hold transactions/s for the hot show? {#hld08-pg-budget}
+Because the real hot-show throughput is far below the benchmark: the primary is shared, every commit waits for the synchronous standby, and all holds fight over one show's rows. Keep ~50% headroom.
+**Why:** benchmarks assume writes spread across rows; contended writes take turns on the same row locks and index pages, and other shows still need their ~360 writes/s. At 50% load a spike slows you; at 100% it topples you.
+**Example:** a toll plaza rated 1,000 cars/min handles far fewer when every car wants the same one lane.
+**Trap:** the 500 users/s admit rate is a dial, not a constant: raise it while hold p99 (the latency 99% of requests beat) stays low, lower it when it climbs.
+
+## BookMyShow waiting room: 1M people poll "where am I?" every 5 s. How do you make that check almost free? {#hld08-ticket-counter}
+Bakery ticket counter: join = `INCR next` gives your number (signed into a token); the admitter bumps `serving` by 500/s; position = your number − serving. Everyone reads the same tiny `serving` value, so the CDN caches it for 1–2 s.
+**Why:** a per-user rank lookup is 200K Redis reads/s; one shared value is cacheable, so ~200K polls/s become ~1 origin read/s per CDN location.
+**Example:** at a deli you compare your paper ticket with the "Now serving 42" screen; nobody asks the counter where they are.
+
+## BookMyShow: bookings open at 10:00:00 and 1M people would click in the same second. How does a lobby turn that spike into a slope? {#hld08-lobby}
+Open a lobby at 9:45; everyone who joins before 10:00 gets a random place, drawn at 10:00. Since being early can't help, you can spread joins with a random client delay and `429 Retry-After`.
+**Why:** a burst is only dangerous when speed decides who wins; remove the payoff and making someone wait 30 s is free and fair. 1M joins over 60 s ≈ 17K `SADD`s/s, under one Redis node's ~100K ops/s.
+**Example:** a lucky-draw box at a mall: dropping your slip in at 9:46 or 9:59 gives the same chance, so nobody stampedes the box.
+**Trap:** bots lose their edge too; refreshing at exactly 10:00:00.000 buys nothing.
